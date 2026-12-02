@@ -226,12 +226,9 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
                         throw IOException("Download chunk failed: $detail for $chunkUrl")
                     }
 
-                    if (totalBytes == null || totalBytes!! <= 0L) {
-                        val resolvedTotal = parseContentRangeTotal(resp.header("Content-Range"))
-                        if (resolvedTotal != null && resolvedTotal > 0L) {
-                            totalBytes = resolvedTotal
-                        }
-                    }
+                    // The server's total is authoritative: the initial total may be an extractor
+                    // estimate (yt-dlp filesize_approx), which can be larger than the real file.
+                    parseContentRangeTotal(resp.header("Content-Range"))?.let { totalBytes = it }
 
                     val body = resp.body ?: throw IOException("Empty response body for $chunkUrl")
                     val buffer = ByteArray(64 * 1024)
@@ -251,8 +248,11 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
                             }
                         }
                     }
+                    // A complete response shorter than the requested range means the file ended
+                    // (a dropped connection fails the read instead). Stop here even if the expected
+                    // total says otherwise: GoogleVideo answers a range past the end with HTTP 400.
                     val expectedChunkBytes = chunkEnd - (bytesSoFar - chunkBytesRead) + 1L
-                    if (totalBytes == null && chunkBytesRead < expectedChunkBytes) {
+                    if (chunkBytesRead < expectedChunkBytes) {
                         totalBytes = bytesSoFar
                     }
                     if (chunkBytesRead == 0L) {

@@ -241,9 +241,33 @@ def _codec_family(codec):
     return codec.split(".", 1)[0]
 
 
+# MediaMuxer can only write AV1 from Android 14 (API 34); older devices fail at addTrack with
+# "Unsupported mime 'video/av01'".
+_AV1_MUXER_MIN_SDK = 34
+_AV1_FAMILIES = ("av01", "av1")
+_android_sdk_cache = []
+
+
+def _android_sdk_int():
+    """The device API level under Chaquopy; None off-device (desktop tests)."""
+    if not _android_sdk_cache:
+        try:
+            from java import jclass
+            _android_sdk_cache.append(int(jclass("android.os.Build$VERSION").SDK_INT))
+        except Exception:
+            _android_sdk_cache.append(None)
+    return _android_sdk_cache[0]
+
+
 def _is_muxer_compatible_video(vcodec):
     family = _codec_family(vcodec)
-    return any(family.startswith(prefix) for prefix in _MUXER_VIDEO_CODECS)
+    if not any(family.startswith(prefix) for prefix in _MUXER_VIDEO_CODECS):
+        return False
+    if family.startswith(_AV1_FAMILIES):
+        sdk = _android_sdk_int()
+        if sdk is not None and sdk < _AV1_MUXER_MIN_SDK:
+            return False
+    return True
 
 
 def _is_muxer_compatible_audio(acodec):

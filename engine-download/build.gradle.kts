@@ -27,6 +27,7 @@ dependencies {
     api(project(":engine-core"))
     implementation(libs.androidx.annotation)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.ext.junit)
 }

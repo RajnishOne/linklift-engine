@@ -262,6 +262,33 @@ class TestGenericMediaResolver(unittest.TestCase):
         self.assertIsNotNone(fmt_1080p.get("merge_audio"))
         self.assertEqual(fmt_1080p["merge_audio"]["ext"], "m4a")
 
+    def test_av1_dropped_below_android_14_before_dedupe(self):
+        # AV1 has the higher bitrate at 1080p, so without filtering it would win the (height, ext)
+        # dedupe and the only 1080p option would be one the device's MediaMuxer can't write.
+        entry = {
+            "formats": [
+                {"format_id": "399", "url": "http://example.com/av1.mp4", "vcodec": "av01.0.08M.08",
+                 "acodec": "none", "ext": "mp4", "height": 1080, "tbr": 5000, "protocol": "https"},
+                {"format_id": "137", "url": "http://example.com/avc.mp4", "vcodec": "avc1.640028",
+                 "acodec": "none", "ext": "mp4", "height": 1080, "tbr": 4000, "protocol": "https"},
+                {"format_id": "140", "url": "http://example.com/audio.m4a", "vcodec": "none",
+                 "acodec": "mp4a.40.2", "ext": "m4a", "abr": 128, "protocol": "https"},
+            ]
+        }
+        import copy
+        from unittest import mock
+        import generic_media_resolver as gmr
+
+        def chosen_1080p(sdk):
+            with mock.patch.object(gmr, "_android_sdk_int", return_value=sdk):
+                formats = _entry_formats(copy.deepcopy(entry))
+            return [f["format_id"] for f in formats if f.get("height") == 1080]
+
+        self.assertEqual(chosen_1080p(31), ["137"])   # Android 12: AV1 can't be muxed
+        self.assertEqual(chosen_1080p(33), ["137"])   # Android 13
+        self.assertEqual(chosen_1080p(34), ["399"])   # Android 14+: AV1 is fine
+        self.assertEqual(chosen_1080p(None), ["399"])  # off-device: unchanged
+
     def test_entry_webpage_url(self):
         entry_yt = {"id": "dQw4w9WgXcQ", "extractor_key": "Youtube"}
         self.assertEqual(_entry_webpage_url(entry_yt), "https://www.youtube.com/watch?v=dQw4w9WgXcQ")

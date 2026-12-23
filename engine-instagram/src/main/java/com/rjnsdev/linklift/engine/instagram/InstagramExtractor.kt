@@ -138,10 +138,32 @@ class InstagramExtractor(
         )
     }
 
+    /** True for app-generated share links like instagram.com/share/<code> or /share/reel/<code>. */
+    fun isInstagramShareUrl(url: String): Boolean {
+        if (!isInstagramHost(url)) return false
+        return Uri.parse(url).pathSegments.firstOrNull().equals("share", ignoreCase = true)
+    }
+
+    /**
+     * Share links only redirect to /reel/<shortcode> for non-browser clients; a browser UA gets a
+     * 200 JS shell. Ask without a browser UA, without following, and read the Location header.
+     */
+    fun resolveShareUrl(url: String): String? {
+        if (!isInstagramShareUrl(url)) return null
+        return runCatching {
+            val client = fallbackClient.newBuilder().followRedirects(false).build()
+            val request = Request.Builder().url(url).header("User-Agent", "curl/8").build()
+            client.newCall(request).execute().use { response ->
+                response.header("Location")?.takeIf { instagramShortcode(it) != null }
+            }
+        }.getOrNull()
+    }
+
     suspend fun inspectInstagramLink(
-        url: String,
+        rawUrl: String,
         fallbackInspectMediaUrl: suspend (String) -> MediaPreview,
     ): MediaPreview {
+        val url = resolveShareUrl(rawUrl) ?: rawUrl
         inspectWithShortcodeResolver(url)?.let { return it }
 
         runCatching { fallbackInspectMediaUrl(url) }.getOrNull()?.let { return it }

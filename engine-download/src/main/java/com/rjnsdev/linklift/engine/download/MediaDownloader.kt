@@ -24,6 +24,16 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
+/** Where to download a track from. */
+data class MediaSource(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val expectedSize: Long? = null,
+)
+
+/** The server answered with an HTTP error status. */
+class HttpStatusException(val code: Int, message: String) : IOException(message)
+
 /**
  * HTTP media downloader: retries with backoff, resumes from the partial file, bounded range
  * requests for GoogleVideo (#13), a finite read timeout (#42) and cancellable requests.
@@ -73,21 +83,29 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
     /**
      * Downloads [url] into [target] with retries and resume (GoogleVideo URLs use bounded
      * range requests). Cancelling the coroutine aborts the in-flight request.
+     *
+     * YouTube sometimes hands out a link its own servers reject with HTTP 403, and links expire
+     * after some hours. Repeating the request doesn't help, a new link does: [refreshSource] is
+     * then called with the rejected URL and returns a replacement, or null to give up. The partial
+     * file is kept only when the new link is known to serve the same bytes.
      */
     suspend fun download(
         url: String,
         headers: Map<String, String>,
         target: File,
         expectedSize: Long? = null,
+        refreshSource: (suspend (rejectedUrl: String) -> MediaSource?)? = null,
         onProgress: (Long, Long?) -> Unit,
     ) {
+        var source = MediaSource(url, headers, expectedSize)
+        var refreshes = 0
         var attempt = 0
         var lastError: Throwable? = null
         while (attempt < DOWNLOAD_MAX_ATTEMPTS) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val bytesBefore = target.takeIf { it.exists() }?.length() ?: 0L
             try {
-                downloadFileAttempt(url, headers, target, expectedSize, onProgress)
+                downloadFileAttempt(source.url, source.headers, target, source.expectedSize, onProgress)
                 return
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -96,6 +114,14 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
                 // Rethrow it as cancellation instead of treating it as a retryable failure.
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 lastError = error
+                if (refreshSource != null && isRejectedLink(error) && refreshes < MAX_LINK_REFRESHES) {
+                    refreshes++
+                    val fresh = refreshSource(source.url) ?: throw error
+                    if (!isSameGoogleVideoFile(source.url, fresh.url)) target.delete()
+                    source = fresh
+                    attempt = 0
+                    continue
+                }
                 // Attempts that made progress don't count towards the limit: a slow connection
                 // that times out now and then keeps resuming instead of failing after 4 stalls.
                 val madeProgress = (target.takeIf { it.exists() }?.length() ?: 0L) > bytesBefore
@@ -148,7 +174,7 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
                 } else {
                     "HTTP ${resp.code}${if (retryable) " (retryable)" else ""}"
                 }
-                throw IOException("Download failed: $detail for $url")
+                throw HttpStatusException(resp.code, "Download failed: $detail for $url")
             }
             val body = resp.body ?: throw IOException("Empty response body for $url")
             val append = resp.code == 206
@@ -223,7 +249,7 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
                         } else {
                             "HTTP ${resp.code}$retryNote"
                         }
-                        throw IOException("Download chunk failed: $detail for $chunkUrl")
+                        throw HttpStatusException(resp.code, "Download chunk failed: $detail for $chunkUrl")
                     }
 
                     // The server's total is authoritative: the initial total may be an extractor
@@ -285,6 +311,9 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
     private fun isRetryableHttpCode(code: Int): Boolean =
         code == 408 || code == 429 || code in 500..599
 
+    private fun isRejectedLink(error: Throwable): Boolean =
+        error is HttpStatusException && (error.code == 403 || error.code == 410)
+
     private fun isTransientDownloadFailure(error: Throwable): Boolean {
         var cause: Throwable? = error
         while (cause != null) {
@@ -317,6 +346,7 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
     companion object {
         private const val TAG = "MediaDownloader"
         private const val DOWNLOAD_MAX_ATTEMPTS = 4
+        private const val MAX_LINK_REFRESHES = 3
         private const val READ_TIMEOUT_SECONDS = 90L
         private const val DOWNLOAD_RETRY_BASE_MS = 1_000L
         private const val DOWNLOAD_RETRY_MAX_MS = 8_000L
@@ -330,6 +360,19 @@ class MediaDownloader(private val okHttpClient: OkHttpClient = defaultClient()) 
             .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
+
+        /**
+         * Whether both links serve the same bytes, so a partial download can continue: same format
+         * (`itag`), size (`clen`) and encode time (`lmt`). Unknown counts as different.
+         */
+        fun isSameGoogleVideoFile(first: String, second: String): Boolean {
+            val a = first.toHttpUrlOrNull() ?: return false
+            val b = second.toHttpUrlOrNull() ?: return false
+            return listOf("itag", "clen", "lmt").all { key ->
+                val value = a.queryParameter(key)
+                !value.isNullOrBlank() && value == b.queryParameter(key)
+            }
+        }
 
         fun resolveGoogleVideoExpectedSize(url: String, metadataSize: Long?): Long? {
             val clen = url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()?.takeIf { it > 0L }

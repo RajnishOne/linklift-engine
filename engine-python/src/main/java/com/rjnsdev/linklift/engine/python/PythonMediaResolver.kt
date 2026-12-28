@@ -120,6 +120,7 @@ class PythonMediaResolver(
             fileName = primary.fileName,
             isDirectLink = false,
             items = items,
+            limitedFormats = json.optBoolean("limited_formats", false),
         )
     }
 
@@ -225,10 +226,12 @@ class PythonMediaResolver(
         fallbackTitle: String?,
         fallbackDescription: String,
     ): PreviewMediaItem {
-        val primary = formats.first()
-        val previewFormat = formats.firstOrNull { !it.isAudioOnly } ?: primary
+        // Describe the version that is offered by default, not a larger HDR one (#119).
+        val previewFormat = formats.firstOrNull { !it.isAudioOnly && !it.isHdr }
+            ?: formats.firstOrNull { !it.isAudioOnly }
+            ?: formats.first()
         val title = json.optString("title").ifBlank { fallbackTitle }?.takeIf { it.isNotBlank() }
-            ?: primary.label
+            ?: previewFormat.label
         val description = json.optString("description").ifBlank { fallbackDescription }
             ?: fallbackDescription
         val durationMs = json.opt("duration_ms").let { value ->
@@ -238,9 +241,9 @@ class PythonMediaResolver(
                 else -> null
             }
         }
-        val resolution = primary.width?.let { width ->
-            primary.height?.let { height -> "${width}x$height" }
-        } ?: primary.height?.let { "${it}p" }
+        val resolution = previewFormat.width?.let { width ->
+            previewFormat.height?.let { height -> "${width}x$height" }
+        } ?: previewFormat.height?.let { "${it}p" }
         val sanitizedTitle = sanitizedPageTitle(title) ?: title
         val fileName = buildSafeFileName(
             title = sanitizedTitle,

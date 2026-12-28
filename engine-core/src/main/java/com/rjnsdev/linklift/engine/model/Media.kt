@@ -163,6 +163,7 @@ data class MediaFormat(
     val mergeAudio: MediaFormat? = null,
     val subtitleUrl: String? = null,
     val subtitleExt: String? = null,
+    val isHdr: Boolean = false,
 ) {
     val requiresMerge: Boolean get() = isVideoOnly && mergeAudio != null
 }
@@ -198,6 +199,8 @@ data class MediaPreview(
     val isDirectLink: Boolean = true,
     val items: List<PreviewMediaItem> = emptyList(),
     val thumbnailUrl: String? = null,
+    /** The site answered with only a basic quality although better ones normally exist (#119). */
+    val limitedFormats: Boolean = false,
 )
 
 data class LinkBatchEntry(

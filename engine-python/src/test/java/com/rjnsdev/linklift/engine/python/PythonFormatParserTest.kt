@@ -90,4 +90,11 @@ class PythonFormatParserTest {
         assertNotNull(value)
         return value!!
     }
+
+    @Test
+    fun readsTheHdrFlagAndDefaultsToNormal() {
+        val base = """"format_id":"335","media_url":"https://cdn/x","kind":"video""""
+        assertTrue(PythonFormatParser.parseFormat(JSONObject("{$base,\"is_hdr\":true}"))!!.isHdr)
+        assertFalse(PythonFormatParser.parseFormat(JSONObject("{$base}"))!!.isHdr)
+    }
 }

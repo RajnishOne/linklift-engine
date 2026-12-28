@@ -28,7 +28,8 @@ import java.io.File
  * abort (cancel / mux error) and safe-replace (#44) paths against the real MediaStore.
  *
  * Fixtures (app/src/androidTest/assets/mux): 2 s H.264 video-only MP4 with B-frames (#15),
- * 2 s AAC .m4a, and 2 s Opus .webm (invalid in MP4, #14).
+ * 2 s AAC .m4a, 2 s Opus .webm (invalid in MP4, #14), and 1 s of synthetic VP9 HDR .webm with a
+ * 10,000-nit mastering display.
  */
 @RunWith(AndroidJUnit4::class)
 class MuxPublishInstrumentedTest {
@@ -79,6 +80,17 @@ class MuxPublishInstrumentedTest {
         // negative sampleTime as end-of-stream and silently produced a video-only file.
         val uri = publisher.publishMuxed(video, audio, "mux-priming.mp4", "video/mp4", "test", subfolder, null) { false }
         assertEquals(setOf("video/avc", "audio/mp4a-latm"), inspect(uri).first)
+    }
+
+    @Test
+    fun hdrWebmMasteredFor10000NitsIsMuxed() {
+        // MediaExtractor reports no tracks for this file as downloaded (RajnishOne/linklift#119).
+        val context = InstrumentationRegistry.getInstrumentation().context
+        val hdr = copyAsset(context, "mux/video_hdr_10000nits.webm")
+        val uri = publisher.publishMuxed(hdr, opus, "mux-hdr.webm", "video/webm", "test", subfolder, null) { false }
+        val (tracks, videoSamples, _) = inspect(uri)
+        assertEquals(setOf("video/x-vnd.on2.vp9", "audio/opus"), tracks)
+        assertEquals("all 24 video frames muxed", 24, videoSamples)
     }
 
     @Test

@@ -23,6 +23,7 @@ object MediaMuxing {
         class Descriptor(val fd: java.io.FileDescriptor) : MuxOutput
     }
 
+    /** [videoFile] must be a temporary file: its HDR header may be corrected in place before reading. */
     fun muxFiles(
         videoFile: File,
         audioFile: File,
@@ -31,6 +32,8 @@ object MediaMuxing {
         isCancelled: () -> Boolean = { false },
     ) {
         if (output is MuxOutput.Path && output.file.exists()) output.file.delete()
+
+        WebmHdrMetadata.clampMaxLuminance(videoFile)
 
         val containerFormat = when {
             outputMimeType.contains("webm", ignoreCase = true) ->

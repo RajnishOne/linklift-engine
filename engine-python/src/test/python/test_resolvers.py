@@ -55,13 +55,10 @@ class TestGenericMediaResolver(unittest.TestCase):
             opts_cookie = _ydl_options(cookie_file_path=f_name)
             self.assertEqual(opts_cookie["cookiefile"], f_name)
             self.assertEqual(opts_cookie["extractor_args"]["youtube"]["player_client"], _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED)
-            self.assertIn("web_creator", _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED)
+            self.assertEqual("tv_downgraded", _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED[0])
             self.assertIn("web_embedded", _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED)
-            self.assertIn("mweb", _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED)
-            self.assertLess(
-                _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED.index("web_creator"),
-                _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED.index("mweb")
-            )
+            # Needs a PO token we can't provide, so it only cost time (#119).
+            self.assertNotIn("web_creator", _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED)
         finally:
             if os.path.exists(f_name):
                 os.remove(f_name)
@@ -669,6 +666,170 @@ class TestInstagramResolver(unittest.TestCase):
         i_res = _sidecar_node_payload(post, image_node)
         self.assertEqual(i_res["kind"], "image")
         self.assertEqual(i_res["media_url"], "http://example.com/sidecar.jpg")
+
+
+def _yt_format(fid, height, vcodec, ext="mp4", acodec="none", tbr=1000, **extra):
+    return {"format_id": fid, "url": f"https://rr1.googlevideo.com/{fid}", "vcodec": vcodec,
+            "acodec": acodec, "ext": ext, "height": height, "tbr": tbr, "protocol": "https", **extra}
+
+
+_YT_M4A = _yt_format("140", None, "none", ext="m4a", acodec="mp4a.40.2", tbr=129, abr=129)
+_YT_OPUS = _yt_format("251", None, "none", ext="webm", acodec="opus", tbr=130, abr=130)
+
+
+class TestHdrFormats(unittest.TestCase):
+    """#119: HDR streams used to hide the normal version at the same resolution."""
+
+    def _formats(self):
+        return _entry_formats({"formats": [
+            _yt_format("137", 1012, "avc1.640028", tbr=1734, dynamic_range="SDR"),
+            _yt_format("248", 1012, "vp9", ext="webm", tbr=1117, dynamic_range="SDR"),
+            _yt_format("335", 1012, "vp9.2", ext="webm", tbr=2366, dynamic_range="HDR10"),
+            _yt_format("699", 1012, "av01.0.08M.10.0.110.09.16.09.0", tbr=2717, dynamic_range="HDR10"),
+            _yt_format("702", 4048, "av01.0.16M.10.0.110.09.16.09.0", tbr=32639, dynamic_range="HDR10"),
+            _YT_M4A, _YT_OPUS,
+        ]})
+
+    def test_hdr_is_listed_next_to_the_normal_version(self):
+        videos = [f for f in self._formats() if not f["is_audio_only"]]
+        self.assertEqual(
+            [(f["format_id"], f["label"], f["is_hdr"]) for f in videos],
+            [
+                ("702", "4048p MP4 HDR", True),
+                ("137", "1012p MP4", False),
+                ("248", "1012p WEBM", False),
+                ("699", "1012p MP4 HDR", True),
+                ("335", "1012p WEBM HDR", True),
+            ],
+        )
+
+    def test_missing_dynamic_range_is_not_hdr(self):
+        fmt = _entry_formats({"formats": [_yt_format("137", 1080, "avc1.640028"), _YT_M4A]})[0]
+        self.assertFalse(fmt["is_hdr"])
+        self.assertEqual(fmt["label"], "1080p MP4")
+
+
+class TestLimitedYouTubeFormats(unittest.TestCase):
+    """#119: YouTube can answer with a single low-quality file while hiding the full list."""
+
+    URL = "https://www.youtube.com/watch?v=WCtJ_EZQQBM"
+    LIMITED = {"title": "v", "extractor_key": "Youtube", "formats": [
+        _yt_format("18", 338, "avc1.42001E", acodec="mp4a.40.2", tbr=300)]}
+    FULL = {"title": "v", "extractor_key": "Youtube", "formats": [
+        LIMITED["formats"][0], _yt_format("137", 1012, "avc1.640028"), _YT_M4A]}
+    EMPTY = {"title": "v", "extractor_key": "Youtube", "formats": []}
+
+    def _resolve(self, answers, cookies=False, url=URL, clock=None):
+        """Runs resolve_url with one canned answer per extraction; returns (payload, attempts)."""
+        import copy
+        from unittest import mock
+        import generic_media_resolver as gmr
+        attempts = []
+        answers = iter(answers)
+
+        class FakeYdl:
+            def __init__(self, options):
+                attempts.append((
+                    options["extractor_args"]["youtube"]["player_client"], "cookiefile" in options))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def extract_info(self, *_args, **_kwargs):
+                answer = next(answers)
+                if isinstance(answer, Exception):
+                    raise answer
+                return copy.deepcopy(answer)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as cookie_file:
+            cookie_file.write("# Netscape HTTP Cookie File")
+            cookie_file.flush()
+            with mock.patch.object(gmr, "YoutubeDL", FakeYdl), \
+                    mock.patch.object(gmr, "_YTDLP_ANDROID_VR_BROKEN", True), \
+                    mock.patch.object(gmr.time, "monotonic", side_effect=clock or (lambda: 0.0)):
+                payload = json.loads(gmr.resolve_url(url, cookie_file.name if cookies else None))
+        return payload, attempts
+
+    @staticmethod
+    def _refused(reason):
+        from yt_dlp.utils import DownloadError
+        return DownloadError(f"ERROR: [youtube] WCtJ_EZQQBM: {reason}")
+
+    @staticmethod
+    def _ids(payload):
+        return [f["format_id"] for f in payload["items"][0]["formats"]]
+
+    def test_full_list_needs_no_extra_attempt(self):
+        payload, attempts = self._resolve([self.FULL])
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(payload["limited_formats"])
+
+    def test_limited_list_is_replaced_by_full_one(self):
+        payload, attempts = self._resolve([self.LIMITED, self.FULL], cookies=True)
+        self.assertEqual(attempts[1:], [(["visionos"], False)])
+        self.assertEqual(self._ids(payload), ["137", "18", "140"])
+        self.assertFalse(payload["limited_formats"])
+
+    def test_tv_client_is_used_when_visionos_keeps_failing(self):
+        # The reporter's case: signed in, and visionos returns nothing.
+        payload, attempts = self._resolve([self.EMPTY, self.EMPTY, self.FULL], cookies=True)
+        self.assertEqual(attempts[1:], [(["visionos"], False), (["tv_samsung"], False)])
+        self.assertFalse(payload["limited_formats"])
+
+    def test_signed_in_session_is_used_after_the_anonymous_clients(self):
+        payload, attempts = self._resolve([self.LIMITED] * 3 + [self.FULL], cookies=True)
+        self.assertEqual([used_cookies for _, used_cookies in attempts], [False, False, False, True])
+        self.assertEqual(attempts[-1][0][0], "tv_downgraded")
+        self.assertFalse(payload["limited_formats"])
+
+    def test_refusal_goes_straight_to_the_signed_in_session(self):
+        payload, attempts = self._resolve([self._refused("not a bot"), self.FULL], cookies=True)
+        self.assertEqual([used_cookies for _, used_cookies in attempts], [False, True])
+        self.assertFalse(payload["limited_formats"])
+
+    def test_first_refusal_is_reported_when_everything_fails(self):
+        with self.assertRaisesRegex(ValueError, "not a bot"):
+            self._resolve([self._refused("not a bot"), self._refused("x"), self._refused("embedding disabled")])
+
+    def test_still_limited_keeps_the_result_and_says_so(self):
+        payload, attempts = self._resolve([self.LIMITED, ValueError("broken"), self._refused("blocked")])
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(self._ids(payload), ["18"])
+        self.assertTrue(payload["limited_formats"])
+
+    def test_empty_retry_never_replaces_a_working_result(self):
+        payload, _ = self._resolve([self.LIMITED, self.EMPTY, self.EMPTY])
+        self.assertEqual(self._ids(payload), ["18"])
+
+    def test_empty_list_falls_back_to_the_clients_with_a_ready_made_file(self):
+        payload, attempts = self._resolve([self.EMPTY] * 3 + [self.LIMITED])
+        self.assertEqual(attempts[-1], (["web_embedded", "tv_simply"], False))
+        self.assertEqual(self._ids(payload), ["18"])
+        self.assertTrue(payload["limited_formats"])
+
+    def test_no_extra_attempt_when_time_is_short(self):
+        ticks = iter([0.0])
+        payload, attempts = self._resolve([self.LIMITED], clock=lambda: next(ticks, 60.0))
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(payload["limited_formats"])
+
+    def test_time_limit_does_not_apply_while_there_is_nothing_to_lose(self):
+        ticks = iter([0.0])
+        payload, _ = self._resolve([self.EMPTY, self.EMPTY, self.FULL], clock=lambda: next(ticks, 60.0))
+        self.assertFalse(payload["limited_formats"])
+
+    def test_live_stream_is_not_reported_as_limited(self):
+        payload, attempts = self._resolve([{**self.LIMITED, "is_live": True}])
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(payload["limited_formats"])
+
+    def test_other_sites_are_never_limited(self):
+        payload, attempts = self._resolve([self.LIMITED], url="https://vimeo.com/1")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(payload["limited_formats"])
 
 
 if __name__ == "__main__":

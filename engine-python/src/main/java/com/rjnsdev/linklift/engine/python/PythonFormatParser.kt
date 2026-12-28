@@ -83,6 +83,7 @@ object PythonFormatParser {
             mergeAudio = json.optJSONObject("merge_audio")?.let { parseFormat(it) },
             subtitleUrl = subtitleObj?.optStringOrNull("url"),
             subtitleExt = subtitleObj?.optStringOrNull("ext"),
+            isHdr = json.optBoolean("is_hdr", false),
         )
     }
 

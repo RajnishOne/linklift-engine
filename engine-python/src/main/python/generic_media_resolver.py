@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 import yt_dlp.version as _ytdlp_ver
@@ -15,9 +16,17 @@ _YTDLP_ANDROID_VR_BROKEN = _YTDLP_VERSION >= (2026, 8, 17)
 
 # For authenticated sessions, clients must support cookies ('SUPPORTS_COOKIES' in yt-dlp).
 # Clients such as android, ios, and visionos do not support cookies.
-# 'web_creator' and 'web_embedded' provide full adaptive video (up to 1440p/4k) and audio formats
-# without mobile web (mweb) SABR-only stream throttling. 'web' and 'mweb' are kept as fallbacks.
-_DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED = ["web_creator", "web_embedded", "web", "mweb"]
+# 'tv_downgraded' is yt-dlp's own choice for signed-in users and returns the full quality list.
+# 'web_creator' used to, but now needs a PO token, which leaves only one low quality (#119).
+# 'web_embedded' and 'web' are kept as fallbacks.
+_DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED = ["tv_downgraded", "web_embedded", "web"]
+
+# Returns the full list without signing in when visionos doesn't. Not in the first attempt because
+# it needs YouTube's JavaScript challenge solved, which is slow on a phone.
+_YOUTUBE_CLIENTS_FULL_LIST_FALLBACK = ["tv_samsung"]
+
+# Last resort: these still offer a ready-made low-quality file.
+_YOUTUBE_CLIENTS_BASIC_FALLBACK = ["web_embedded", "tv_simply"]
 
 if _YTDLP_ANDROID_VR_BROKEN:
     _DEFAULT_YOUTUBE_CLIENTS_ANONYMOUS = ["visionos", "web", "android"]
@@ -275,6 +284,12 @@ def _is_muxer_compatible_audio(acodec):
     return any(family.startswith(prefix) for prefix in _MUXER_AUDIO_CODECS)
 
 
+def _is_hdr(fmt):
+    """Whether yt-dlp marks the stream as HDR ("HDR10", "HDR10+", "HLG", "DV"...)."""
+    dynamic_range = str(fmt.get("dynamic_range") or "SDR").upper()
+    return dynamic_range != "SDR"
+
+
 def _format_payload(fmt):
     if not fmt:
         return None
@@ -324,6 +339,9 @@ def _format_payload(fmt):
 
     mime_type = _mime_from_kind(kind, ext)
     label = _format_label(fmt, kind, ext, height, fps, abr)
+    is_hdr = has_video and _is_hdr(fmt)
+    if is_hdr:
+        label = f"{label} HDR"
 
     http_headers = fmt.get("http_headers") or {}
     if not isinstance(http_headers, dict):
@@ -348,6 +366,7 @@ def _format_payload(fmt):
         "is_audio_only": is_audio_only,
         "is_video_only": is_video_only,
         "is_progressive": is_progressive,
+        "is_hdr": is_hdr,
         "http_headers": {str(k): str(v) for k, v in http_headers.items() if v},
         "language_preference": fmt.get("language_preference"),
         "format_note": fmt.get("format_note"),
@@ -453,10 +472,15 @@ def _entry_formats(entry):
         elif fmt.get("is_audio_only"):
             audio_only.append(fmt)
 
-    # Dedupe progressive by (height, ext) — keep best bitrate.
+    # HDR streams have a higher bitrate than the normal version at the same resolution, so they are
+    # a separate option rather than competing with it (#119).
+    def _option_key(fmt):
+        return (fmt.get("height") or 0, fmt.get("ext"), bool(fmt.get("is_hdr")))
+
+    # Dedupe progressive by (height, ext, HDR) — keep best bitrate.
     progressive_dedup = {}
     for fmt in progressive:
-        key = (fmt.get("height") or 0, fmt.get("ext"))
+        key = _option_key(fmt)
         existing = progressive_dedup.get(key)
         if not existing or (fmt.get("tbr") or 0) > (existing.get("tbr") or 0):
             progressive_dedup[key] = fmt
@@ -465,10 +489,10 @@ def _entry_formats(entry):
         key=lambda f: (-(f.get("height") or 0), -(f.get("tbr") or 0)),
     )
 
-    # Dedupe video-only by (height, ext) — keep best bitrate.
+    # Dedupe video-only by (height, ext, HDR) — keep best bitrate.
     video_only_dedup = {}
     for fmt in video_only:
-        key = (fmt.get("height") or 0, fmt.get("ext"))
+        key = _option_key(fmt)
         existing = video_only_dedup.get(key)
         if not existing or (fmt.get("tbr") or 0) > (existing.get("tbr") or 0):
             video_only_dedup[key] = fmt
@@ -476,6 +500,7 @@ def _entry_formats(entry):
         video_only_dedup.values(),
         key=lambda f: (
             -(f.get("height") or 0),
+            1 if f.get("is_hdr") else 0,
             0 if (f.get("ext") or "").lower() in _MP4_FAMILY_EXTS else 1,
             -(f.get("tbr") or 0),
         ),
@@ -532,13 +557,13 @@ def _entry_formats(entry):
 
     # Merge video options: progressive first, then a video-only entry for any
     # resolution not already covered by progressive (e.g. 1080p, 1440p).
-    seen_heights = {(p.get("height") or 0, p.get("ext")) for p in progressive_sorted}
+    seen_options = {_option_key(p) for p in progressive_sorted}
     extra_merge = []
     for v_fmt in video_only_paired:
-        key = (v_fmt.get("height") or 0, v_fmt.get("ext"))
-        if key not in seen_heights:
+        key = _option_key(v_fmt)
+        if key not in seen_options:
             extra_merge.append(v_fmt)
-            seen_heights.add(key)
+            seen_options.add(key)
 
     combined_videos = progressive_sorted + extra_merge
     if not combined_videos and video_only_sorted:
@@ -546,6 +571,7 @@ def _entry_formats(entry):
 
     combined_videos.sort(key=lambda f: (
         -(f.get("height") or 0),
+        1 if f.get("is_hdr") else 0,
         0 if (f.get("ext") or "").lower() in _MP4_FAMILY_EXTS else 1,
         0 if f.get("is_progressive") else 1,
         -(f.get("tbr") or 0),
@@ -704,11 +730,121 @@ def _entry_payload(entry, fallback_title=None, fallback_description=None):
     }
 
 
+# When the clients with the full list fail, YouTube can still answer with a single ready-made
+# low-quality file, so extraction "succeeds" with one 360p-class option (#119).
+# Extra attempts to improve on that have to fit the app's overall analysis deadline
+# (RESOLUTION_TIMEOUT_MS, 90s): running into it would lose a result that already works. Solving the
+# JavaScript challenge can take 30s or more on a phone, so none starts after this many seconds, and
+# each uses shorter timeouts than a normal extraction.
+_LIMITED_RETRY_WINDOW_SECONDS = 35
+_LIMITED_RETRY_OPTIONS = {"socket_timeout": 10, "extractor_retries": 1}
+
+
+def _is_direct_video(fmt):
+    protocol = (fmt.get("protocol") or "").lower()
+    return bool(
+        fmt.get("url")
+        and (not protocol or protocol in _DIRECT_HTTP_PROTOCOLS)
+        and (fmt.get("vcodec") or "none").lower() != "none"
+    )
+
+
+def _is_limited_youtube_info(info):
+    """True when no entry has a separate (adaptive) video track we can download.
+
+    Checked on yt-dlp's own list, before codecs this device can't mux are dropped, so a device
+    limit is never mistaken for a limited answer from YouTube.
+    """
+    return not any(
+        _is_direct_video(fmt) and (fmt.get("acodec") or "none").lower() == "none"
+        for entry in _entry_iter(info)
+        for fmt in entry.get("formats") or []
+    )
+
+
+def _is_live(info):
+    return any(
+        entry.get("is_live") or entry.get("live_status") == "is_live"
+        for entry in _entry_iter(info)
+    )
+
+
+def _items_from_info(info, fallback_title, fallback_description):
+    items = []
+    for child in _entry_iter(info):
+        payload = _entry_payload(
+            child,
+            fallback_title=fallback_title,
+            fallback_description=fallback_description,
+        )
+        if payload:
+            items.append(payload)
+    return items
+
+
+def _info_rank(info):
+    """Orders results: any downloadable item, then a full list, then the highest resolution."""
+    items = _items_from_info(info, "", "")
+    heights = [f.get("height") or 0 for item in items for f in item.get("formats") or []]
+    return (bool(items), not _is_limited_youtube_info(info), max(heights, default=0))
+
+
+def _youtube_retry_attempts(info, cookie_file_path):
+    """The (cookie file, clients) attempts to make after the first one, in order."""
+    signed_in = [(cookie_file_path, _DEFAULT_YOUTUBE_CLIENTS_AUTHENTICATED)] if cookie_file_path else []
+    full_list = [(None, _YOUTUBE_CLIENTS_FULL_LIST_FALLBACK)]
+    basic = [(None, _YOUTUBE_CLIENTS_BASIC_FALLBACK)]
+    if not info:
+        # YouTube refused (bot check, age limit, members only): signing in is what can change that.
+        return signed_in + full_list + basic
+    if _is_live(info):
+        return signed_in
+    # It answered, but without the full list. visionos alone is cheap and may just have failed once.
+    visionos = [(None, ["visionos"])] if _YTDLP_ANDROID_VR_BROKEN else []
+    return visionos + full_list + signed_in + basic
+
+
+def _retry_youtube(url, info, error, started_at, cookie_file_path):
+    """Tries other clients until one returns the full list; returns the best (info, error)."""
+    has_items = bool(_items_from_info(info, "", ""))
+    for cookies, clients in _youtube_retry_attempts(info, cookie_file_path):
+        if has_items and time.monotonic() - started_at > _LIMITED_RETRY_WINDOW_SECONDS:
+            break
+        if has_items and clients is _YOUTUBE_CLIENTS_BASIC_FALLBACK:
+            break
+        options = _ydl_options(
+            cookie_file_path=cookies,
+            noplaylist=True,
+            extract_flat=False,
+            playlistend=1,
+            **(_LIMITED_RETRY_OPTIONS if has_items else {}),
+        )
+        options["extractor_args"]["youtube"]["player_client"] = clients
+        try:
+            with YoutubeDL(options) as ydl:
+                new_info = ydl.extract_info(url, download=False)
+        except DownloadError as new_error:
+            # The first refusal explains the problem best, unless the signed-in one says otherwise.
+            if cookies or error is None:
+                error = new_error
+            continue
+        except Exception:
+            # An unexpected failure of an extra attempt must not lose what we already have.
+            continue
+        if _info_rank(new_info) > _info_rank(info):
+            info = new_info
+            has_items = has_items or bool(_items_from_info(info, "", ""))
+        if has_items and not _is_limited_youtube_info(info):
+            break
+    return info, error
+
+
 def resolve_url(url, cookie_file_path=None):
     url = (url or "").strip()
     if not url:
         raise ValueError("Empty media URL")
 
+    started_at = time.monotonic()
     is_youtube = ("youtube" in url.lower()) or ("youtu.be" in url.lower())
 
     # For YouTube, anonymous extraction with android/ios client produces reliable
@@ -742,42 +878,11 @@ def resolve_url(url, cookie_file_path=None):
     except DownloadError as error:
         last_error = error
 
-    # If anonymous extraction failed on YouTube and cookies are available, try with cookies
-    if not info and is_youtube and has_valid_cookies:
-        cookie_options = _ydl_options(
-            cookie_file_path=cookie_file_path,
-            noplaylist=True,
-            extract_flat=False,
-            playlistend=1,
+    if is_youtube and _is_limited_youtube_info(info):
+        info, last_error = _retry_youtube(
+            url, info, last_error, started_at,
+            cookie_file_path=cookie_file_path if has_valid_cookies else None,
         )
-        try:
-            with YoutubeDL(cookie_options) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except DownloadError as cookie_err:
-            last_error = cookie_err
-
-    if not info and is_youtube:
-        # Fallback: try the secondary client list
-        _fallback_clients = (
-            ["web_embedded", "web", "mweb"] if has_valid_cookies
-            else (
-                ["web", "tv_simply"] if _YTDLP_ANDROID_VR_BROKEN
-                else ["android_vr", "web"]
-            )
-        )
-        fallback_options = _ydl_options(
-            cookie_file_path=cookie_file_path,
-            noplaylist=True,
-            extract_flat=False,
-            playlistend=1,
-        )
-        if "youtube" in fallback_options.get("extractor_args", {}):
-            fallback_options["extractor_args"]["youtube"]["player_client"] = _fallback_clients
-        try:
-            with YoutubeDL(fallback_options) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except DownloadError as fallback_err:
-            last_error = fallback_err
 
     if not info and last_error:
         raise ValueError(_clean_yt_dlp_error(str(last_error)))
@@ -789,37 +894,10 @@ def resolve_url(url, cookie_file_path=None):
     extractor = entry.get("extractor_key") or entry.get("extractor") or "Media"
     fallback_title = (entry.get("title") or extractor).strip()
     fallback_description = f"Resolved with yt-dlp from {extractor}"
-    items = []
-    for child in _entry_iter(info):
-        payload = _entry_payload(
-            child,
-            fallback_title=fallback_title,
-            fallback_description=fallback_description,
-        )
-        if payload:
-            items.append(payload)
+    items = _items_from_info(info, fallback_title, fallback_description)
 
-    if not items:
-        # If no items found and we haven't tried cookies yet on YouTube, try with cookies as a last resort
-        if is_youtube and has_valid_cookies and primary_cookie_path is None:
-            cookie_options = _ydl_options(
-                cookie_file_path=cookie_file_path,
-                noplaylist=True,
-                extract_flat=False,
-            )
-            try:
-                with YoutubeDL(cookie_options) as ydl:
-                    cookie_info = ydl.extract_info(url, download=False)
-                    for child in _entry_iter(cookie_info):
-                        payload = _entry_payload(
-                            child,
-                            fallback_title=fallback_title,
-                            fallback_description=fallback_description,
-                        )
-                        if payload:
-                            items.append(payload)
-            except Exception:
-                pass
+    # A live stream never has separate video tracks, so there is nothing missing to report.
+    limited = is_youtube and _is_limited_youtube_info(info) and not _is_live(info)
 
     if not items:
         raise ValueError("No downloadable media URL found")
@@ -829,6 +907,7 @@ def resolve_url(url, cookie_file_path=None):
     primary["description"] = fallback_description
     primary["platform"] = extractor
     primary["items"] = items
+    primary["limited_formats"] = limited
     return json.dumps(primary)
 
 

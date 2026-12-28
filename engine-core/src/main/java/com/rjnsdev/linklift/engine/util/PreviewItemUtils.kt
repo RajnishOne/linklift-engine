@@ -203,6 +203,34 @@ fun chooseFormatForPreset(
     }
 }
 
+/**
+ * The video format for retrying a download that used [previousFormatId] / [previousHeight]: the
+ * same format if it's still offered, else the best one at the closest height not above it, else
+ * the lowest available. Null when nothing was recorded or there is no video to choose from.
+ */
+fun chooseFormatForRetry(
+    formats: List<MediaFormat>,
+    previousFormatId: String?,
+    previousHeight: Int?,
+    videoPref: VideoFormatPreference = VideoFormatPreference.Any,
+    audioPref: AudioFormatPreference = AudioFormatPreference.Any,
+): MediaFormat? {
+    val videoFormats = formats.filter { !it.isAudioOnly }
+    // Some sites reuse generic ids, so the height has to agree as well when it is known.
+    videoFormats.firstOrNull {
+        it.formatId == previousFormatId && (previousHeight == null || it.height == previousHeight)
+    }?.let { return it }
+    if (previousHeight == null) return null
+    val heights = videoFormats.mapNotNull { it.height }
+    val target = heights.filter { it <= previousHeight }.maxOrNull() ?: heights.minOrNull() ?: return null
+    return chooseFormatForPreset(
+        formats = videoFormats.filter { it.height == target },
+        preset = QualityPreset.BestQuality,
+        videoPref = videoPref,
+        audioPref = audioPref,
+    )
+}
+
 /** Container/extension/MIME the merge service will produce for a chosen format. */
 data class PlannedOutput(val ext: String, val mimeType: String, val isMp3: Boolean)
 

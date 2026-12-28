@@ -85,14 +85,14 @@ object MediaMuxing {
                 isCancelled = isCancelled,
             )
 
+            // stop() writes the index; if it fails the file is unplayable, so let the error propagate
+            // instead of publishing a corrupt download (#119).
+            muxer.stop()
             success = true
         } finally {
             runCatching { videoExtractor.release() }
             runCatching { audioExtractor.release() }
-            runCatching {
-                if (success) muxer.stop()
-                muxer.release()
-            }
+            runCatching { muxer.release() }
             // On failure the caller aborts the pending download (deletes the partial output).
             if (!success && output is MuxOutput.Path && output.file.exists()) output.file.delete()
         }

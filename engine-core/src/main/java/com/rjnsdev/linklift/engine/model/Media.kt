@@ -164,6 +164,8 @@ data class MediaFormat(
     val subtitleUrl: String? = null,
     val subtitleExt: String? = null,
     val isHdr: Boolean = false,
+    /** False when this device declares no decoder for it, so it may not play here. */
+    val isPlayableOnDevice: Boolean = true,
 ) {
     val requiresMerge: Boolean get() = isVideoOnly && mergeAudio != null
 }

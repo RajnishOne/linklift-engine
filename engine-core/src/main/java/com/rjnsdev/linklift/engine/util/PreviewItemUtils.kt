@@ -127,7 +127,10 @@ fun chooseFormatForPreset(
     val audioOnlyFormats = formats.filter { it.isAudioOnly }
     // HDR is only picked for the user when there is no normal version at all (#119): it is much
     // larger, and looks washed out on screens and in apps without HDR support.
-    val videoFormats = formats.filter { !it.isAudioOnly }.let { all -> all.filter { !it.isHdr }.ifEmpty { all } }
+    // Before that, formats this device can't play are left out if there is anything else.
+    val videoFormats = formats.filter { !it.isAudioOnly }
+        .let { all -> all.filter { it.isPlayableOnDevice }.ifEmpty { all } }
+        .let { playable -> playable.filter { !it.isHdr }.ifEmpty { playable } }
 
     // If audio-only is preferred or this collection only contains audio streams
     if (preferAudioOnly && audioOnlyFormats.isNotEmpty()) {

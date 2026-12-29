@@ -226,8 +226,10 @@ class PythonMediaResolver(
         fallbackTitle: String?,
         fallbackDescription: String,
     ): PreviewMediaItem {
-        // Describe the version that is offered by default, not a larger HDR one (#119).
-        val previewFormat = formats.firstOrNull { !it.isAudioOnly && !it.isHdr }
+        // Describe the version that is offered by default, not a larger HDR one or one this
+        // device can't play (#119).
+        val previewFormat = formats.firstOrNull { !it.isAudioOnly && !it.isHdr && it.isPlayableOnDevice }
+            ?: formats.firstOrNull { !it.isAudioOnly && it.isPlayableOnDevice }
             ?: formats.firstOrNull { !it.isAudioOnly }
             ?: formats.first()
         val title = json.optString("title").ifBlank { fallbackTitle }?.takeIf { it.isNotBlank() }
@@ -273,7 +275,8 @@ class PythonMediaResolver(
         )
     }
 
-    fun parseMediaFormats(array: JSONArray?): List<MediaFormat> = PythonFormatParser.parseFormats(array)
+    fun parseMediaFormats(array: JSONArray?): List<MediaFormat> =
+        DeviceVideoSupport.mark(PythonFormatParser.parseFormats(array))
 
     private fun buildPlaylistBatchFromPayload(sourceUrl: String, payload: String): LinkBatch? =
         PythonPlaylistParser.parse(sourceUrl, payload)
